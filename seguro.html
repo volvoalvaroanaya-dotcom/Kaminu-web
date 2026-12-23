@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<title>Kaminu Secure · Trayecto en directo</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+  :root { --bg: #0D1330; --card: #1A2250; --text: #F3F5FF; --muted: #A9B0D6; --blue: #2F7BFF; --green: #22C47A; --red: #E5484D; --gold: #F5B841; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font-family: -apple-system, "Segoe UI", Inter, Arial, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  header { padding: 14px 16px 10px; display: flex; align-items: center; gap: 10px; }
+  header b { font-size: 17px; }
+  header span { color: var(--muted); font-size: 13px; }
+  #status { margin: 0 12px 10px; padding: 14px 16px; border-radius: 16px; background: var(--card); }
+  #status h1 { margin: 0 0 4px; font-size: 19px; line-height: 1.25; }
+  #status p { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.4; }
+  #status.alert { background: #4A1420; box-shadow: inset 0 0 0 2px var(--red); }
+  #status.alert h1 { color: #FFD7D2; }
+  #status.arrived { box-shadow: inset 0 0 0 2px var(--green); }
+  #map { flex: 1; min-height: 300px; margin: 0 12px 12px; border-radius: 16px; overflow: hidden; }
+  .row { display: flex; gap: 8px; margin: 0 12px 14px; }
+  .btn { flex: 1; text-align: center; padding: 13px; border-radius: 12px; background: var(--card); color: var(--text); text-decoration: none; font-weight: 700; font-size: 14px; }
+  .btn.red { background: var(--red); }
+  .dot { width: 18px; height: 18px; border-radius: 50%; background: var(--blue); border: 3px solid #fff; box-shadow: 0 0 0 6px rgba(47,123,255,.3); }
+  .dot.alert { background: var(--red); box-shadow: 0 0 0 6px rgba(229,72,77,.35); }
+  .dest { width: 26px; height: 26px; border-radius: 50%; background: var(--gold); border: 3px solid #fff; display: grid; place-items: center; font-size: 13px; }
+  footer { text-align: center; color: var(--muted); font-size: 11px; padding: 0 0 14px; }
+  #gone { display: none; margin: 40px 20px; text-align: center; color: var(--muted); }
+</style>
+</head>
+<body>
+<header><b>Kaminu Secure</b><span id="sub"></span></header>
+<section id="status"><h1 id="title">…</h1><p id="detail"></p></section>
+<div id="map"></div>
+<div class="row" id="actions"></div>
+<div id="gone"></div>
+<footer>kaminu.es</footer>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+(() => {
+  const FN = 'https://epfftuaqenqhzflkmeyt.supabase.co/functions/v1/kaminu-secure';
+  const code = new URLSearchParams(location.search).get('c') || '';
+  const es = (navigator.language || 'es').toLowerCase().startsWith('es');
+  const T = es ? {
+    sub: 'Trayecto en directo', going: (n, d) => `${n} va de camino${d ? ' a ' + d : ''}`, eta: (t) => `Llegada prevista hacia las ${t}.`,
+    alert: (n) => `${n} no ha respondido a «¿Todo bien?»`, alertD: 'Intenta llamar. Si no contesta y crees que está en peligro, llama a emergencias (112 en Europa).',
+    arrived: (n) => `${n} ha llegado bien`, arrivedD: (d) => d ? `Ha llegado a ${d}.` : '', stopped: (n) => `${n} ha terminado de compartir el trayecto`,
+    seen: (m) => m < 1 ? 'Posición actualizada hace menos de un minuto.' : `Última posición hace ${m} min.`, old: (m) => ` Sin señal desde hace ${m} min.`,
+    gone: 'Este enlace ya no está activo: el trayecto terminó o el enlace no es correcto.', maps: 'Abrir en mapas', sos: 'Llamar al 112', you: 'Última posición', dest: 'Destino'
+  } : {
+    sub: 'Live trip', going: (n, d) => `${n} is on the way${d ? ' to ' + d : ''}`, eta: (t) => `Expected around ${t}.`,
+    alert: (n) => `${n} hasn't answered “Everything OK?”`, alertD: 'Try calling. If there is no answer and you think they are in danger, call emergency services (112 in Europe, 911 in the US).',
+    arrived: (n) => `${n} arrived safely`, arrivedD: (d) => d ? `Arrived at ${d}.` : '', stopped: (n) => `${n} stopped sharing the trip`,
+    seen: (m) => m < 1 ? 'Position updated less than a minute ago.' : `Last position ${m} min ago.`, old: (m) => ` No signal for ${m} min.`,
+    gone: 'This link is no longer active: the trip ended or the link is wrong.', maps: 'Open in maps', sos: 'Call 112', you: 'Last position', dest: 'Destination'
+  };
+  document.documentElement.lang = es ? 'es' : 'en';
+  document.getElementById('sub').textContent = T.sub;
+  const $ = (id) => document.getElementById(id);
+  const map = L.map('map', { zoomControl: false, attributionControl: true }).setView([40.4168, -3.7038], 13);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap' }).addTo(map);
+  let me = null, dest = null, line = null, fitted = false, timer = null;
+
+  function gone() {
+    $('status').style.display = 'none'; $('map').style.display = 'none'; $('actions').style.display = 'none';
+    $('gone').style.display = 'block'; $('gone').textContent = T.gone;
+    clearInterval(timer);
+  }
+
+  function draw(t) {
+    const name = t.name || 'Kaminu';
+    const st = $('status');
+    st.className = t.status === 'alert' ? 'alert' : t.status === 'arrived' ? 'arrived' : '';
+    const mins = t.last_at ? Math.floor((Date.now() - new Date(t.last_at).getTime()) / 60000) : null;
+    const hhmm = (s) => new Date(s).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    if (t.status === 'alert') { $('title').textContent = T.alert(name); $('detail').textContent = T.alertD; }
+    else if (t.status === 'arrived') { $('title').textContent = T.arrived(name); $('detail').textContent = T.arrivedD(t.dest_name); }
+    else if (t.status === 'stopped') { $('title').textContent = T.stopped(name); $('detail').textContent = ''; }
+    else {
+      $('title').textContent = T.going(name, t.dest_name);
+      $('detail').textContent = (t.eta ? T.eta(hhmm(t.eta)) + ' ' : '') + (mins !== null ? T.seen(mins) : '') + (mins !== null && mins >= 10 ? T.old(mins) : '');
+    }
+    if (t.status === 'alert' && mins !== null) $('detail').textContent += ' ' + T.seen(mins);
+
+    const pts = (t.path || []).map((p) => [p[0], p[1]]);
+    if (line) line.setLatLngs(pts); else if (pts.length) line = L.polyline(pts, { color: '#2F7BFF', weight: 5, opacity: .85 }).addTo(map);
+    if (t.last_lat != null) {
+      const ll = [t.last_lat, t.last_lng];
+      const icon = L.divIcon({ className: '', html: `<div class="dot${t.status === 'alert' ? ' alert' : ''}"></div>`, iconSize: [18, 18], iconAnchor: [9, 9] });
+      if (me) { me.setLatLng(ll); me.setIcon(icon); } else me = L.marker(ll, { icon, title: T.you }).addTo(map);
+    }
+    if (t.dest_lat != null && !dest) {
+      dest = L.marker([t.dest_lat, t.dest_lng], { title: T.dest, icon: L.divIcon({ className: '', html: '<div class="dest">🏨</div>', iconSize: [26, 26], iconAnchor: [13, 13] }) }).addTo(map);
+    }
+    if (!fitted) {
+      const all = pts.slice(); if (t.last_lat != null) all.push([t.last_lat, t.last_lng]); if (t.dest_lat != null) all.push([t.dest_lat, t.dest_lng]);
+      if (all.length > 1) map.fitBounds(all, { padding: [40, 40], maxZoom: 17 }); else if (all.length) map.setView(all[0], 16);
+      fitted = all.length > 0;
+    } else if (t.status !== 'arrived' && me) { if (!map.getBounds().contains(me.getLatLng())) map.panTo(me.getLatLng()); }
+
+    const a = $('actions'); a.innerHTML = '';
+    if (t.last_lat != null) {
+      const m = document.createElement('a'); m.className = 'btn'; m.textContent = T.maps;
+      m.href = `https://maps.google.com/?q=${t.last_lat.toFixed(5)},${t.last_lng.toFixed(5)}`; m.target = '_blank'; m.rel = 'noopener'; a.appendChild(m);
+    }
+    if (t.status === 'alert') { const s = document.createElement('a'); s.className = 'btn red'; s.textContent = T.sos; s.href = 'tel:112'; a.appendChild(s); }
+    if (t.status === 'arrived' || t.status === 'stopped') clearInterval(timer);
+  }
+
+  async function load() {
+    if (!code) return gone();
+    try {
+      const r = await fetch(FN, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'view', c: code }) });
+      if (r.status === 404) return gone();
+      if (r.ok) draw(await r.json());
+    } catch (e) { /* offline for a moment: try again on the next tick */ }
+  }
+  load();
+  timer = setInterval(load, 15000);
+})();
+</script>
+</body>
+</html>
